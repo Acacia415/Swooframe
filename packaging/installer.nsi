@@ -6,7 +6,7 @@ ManifestDPIAware true
   !define APP_NAME "Swooframe"
 !endif
 !ifndef APP_VERSION
-  !define APP_VERSION "3.0.1"
+  !define APP_VERSION "3.0.2"
 !endif
 !ifndef APP_PUBLISHER
   !define APP_PUBLISHER "Swooframe Contributors"

@@ -2,7 +2,7 @@
 
 <img src="assets/icons/swooframe.png" width="96" alt="衔帧翠鸟图标">
 
-衔帧 Swooframe 是一款面向 Windows 10 / 11 x64 的开源截图与桌面贴图工具。可以把选区钉在屏幕上做对照，也可以添加标注、识别文字、翻译图片、拼接滚动长截图或录制屏幕区域。v3.0.1 使用翠鸟图标，采用 C++20 和 Qt 6，安装后无需配置 Python。
+衔帧 Swooframe 是一款面向 Windows 10 / 11 x64 的开源截图与桌面贴图工具。可以把选区钉在屏幕上做对照，也可以添加标注、识别文字、翻译图片、拼接滚动长截图或录制屏幕区域。v3.0.2 使用翠鸟图标，采用 C++20 和 Qt 6，安装后无需配置 Python。
 
 **[下载最新正式版](https://github.com/Acacia415/Swooframe/releases/latest)** · [更新记录](https://github.com/Acacia415/Swooframe/releases) · [反馈问题](https://github.com/Acacia415/Swooframe/issues)
 

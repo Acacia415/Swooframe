@@ -1,7 +1,7 @@
 param(
     [ValidateSet('Release', 'RelWithDebInfo')]
     [string]$Config = 'Release',
-    [string]$AppVersion = '3.0.1',
+    [string]$AppVersion = '3.0.2',
     [string]$BuildDir = '',
     [string]$OutDir = '',
     [switch]$SkipBuild,
