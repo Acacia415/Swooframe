@@ -25,7 +25,7 @@ void RecorderHudWindow::buildLayout() {
     timerLabel_->setObjectName(QStringLiteral("PixRecordTimeLabel"));
     row->addWidget(timerLabel_);
     sizeLabel_ = new QLabel(QStringLiteral("0 B"), this);
-    sizeLabel_->setToolTip(QStringLiteral("录制中显示估算体积，保存后显示文件大小"));
+    sizeLabel_->setToolTip(QStringLiteral("录制中显示当前体积（动图格式为估算值），保存后显示最终大小"));
     row->addWidget(sizeLabel_);
 
     fpsCombo_ = new HudCombo(this);
@@ -178,14 +178,23 @@ void RecorderHudWindow::applyStateVisuals(RecorderState nextState) {
 void RecorderHudWindow::updateStats(const contracts::RecordStats& stats) {
     lastStats_ = stats;
     const qint64 tenths = std::max<int64_t>(0, stats.elapsedMs) / 100;
-    timerLabel_->setText(QStringLiteral("%1:%2.%3").arg(tenths / 600, 2, 10, QLatin1Char('0'))
-                                  .arg(tenths / 10 % 60, 2, 10, QLatin1Char('0')).arg(tenths % 10));
+    const qint64 totalSeconds = tenths / 10;
+    if (totalSeconds >= 3600) {
+        timerLabel_->setText(QStringLiteral("%1:%2:%3").arg(totalSeconds / 3600, 2, 10, QLatin1Char('0'))
+                                      .arg((totalSeconds / 60) % 60, 2, 10, QLatin1Char('0'))
+                                      .arg(totalSeconds % 60, 2, 10, QLatin1Char('0')));
+    } else {
+        timerLabel_->setText(QStringLiteral("%1:%2.%3").arg(tenths / 600, 2, 10, QLatin1Char('0'))
+                                      .arg(tenths / 10 % 60, 2, 10, QLatin1Char('0')).arg(tenths % 10));
+    }
     const auto bytes = stats.outputBytes;
     QString value;
-    if (bytes >= 1024 * 1024) value = QStringLiteral("%1 MiB").arg(double(bytes) / (1024 * 1024), 0, 'f', 1);
+    if (bytes >= 1024ULL * 1024 * 1024) value = QStringLiteral("%1 GiB").arg(double(bytes) / (1024.0 * 1024 * 1024), 0, 'f', 2);
+    else if (bytes >= 1024 * 1024) value = QStringLiteral("%1 MiB").arg(double(bytes) / (1024 * 1024), 0, 'f', 1);
     else if (bytes >= 1024) value = QStringLiteral("%1 KiB").arg(double(bytes) / 1024, 0, 'f', 1);
     else value = QStringLiteral("%1 B").arg(bytes);
-    sizeLabel_->setText(bytes && !saveCompleted_ ? QStringLiteral("约 %1").arg(value) : value);
+    const bool isEstimated = bytes && !saveCompleted_ && formatCombo_->currentData().toString() != QStringLiteral("mp4");
+    sizeLabel_->setText(isEstimated ? QStringLiteral("约 %1").arg(value) : value);
     if (stats.unavailableAudio && reportedAudioWarnings_ != stats.unavailableAudio) {
         reportedAudioWarnings_ = stats.unavailableAudio;
         const auto source = stats.unavailableAudio == uint8_t(contracts::RecordingAudioSource::System)

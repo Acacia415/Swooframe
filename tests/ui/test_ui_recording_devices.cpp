@@ -1,6 +1,11 @@
 #include <QComboBox>
+#include <QFileInfo>
+#include <QLabel>
 #include <QMenu>
 #include <QPushButton>
+#include <QSignalSpy>
+#include <QTemporaryDir>
+#include <QTimer>
 #include <QToolButton>
 #include <QtTest>
 
@@ -94,6 +99,71 @@ private slots:
         hud.cameraPipButton()->setChecked(false);
         QVERIFY(!camera->isVisible());
         QVERIFY(!recorder.recordingConfig().enableCameraPip);
+        hud.cancelRecording();
+    }
+
+    void recordingHasNoGlobalEscapePollAndSavesWithWarningOnLowDiskAutoStop() {
+        class WarningStopRecorder final : public IScreenRecorder {
+        public:
+            bool start(const RecordConfig& config, StatsCallback onStats = {}) override {
+                observer_ = onStats;
+                return inner_.start(config, std::move(onStats));
+            }
+            bool pause() override { return inner_.pause(); }
+            bool resume() override { return inner_.resume(); }
+            RecordStats stop() override {
+                auto result = inner_.stop();
+                result.errorMessage = "磁盘剩余空间不足，已自动停止并保存当前录屏。";
+                return result;
+            }
+            RecordStats stats() const override { return inner_.stats(); }
+            void discard() override { inner_.discard(); }
+            void setCameraPreviewEnabled(bool enabled) override { inner_.setCameraPreviewEnabled(enabled); }
+            RecorderCameraPreview cameraPreview() const override { return inner_.cameraPreview(); }
+            void setRecordingVisuals(const RecordingVisuals& visuals) override { inner_.setRecordingVisuals(visuals); }
+            std::vector<RecordingAudioDevice> audioDevices(RecordingAudioSource source) const override {
+                return inner_.audioDevices(source);
+            }
+            RecordExportResult exportRecording(const RecordExportRequest& req, std::stop_token st = {},
+                                               ProgressCallback prog = {}) override {
+                return inner_.exportRecording(req, st, std::move(prog));
+            }
+            void triggerAutoStopWithWarning() {
+                auto s = stop();
+                if (observer_) observer_(s);
+            }
+        private:
+            swooframe::fakes::FakeScreenRecorder inner_;
+            StatsCallback observer_;
+        };
+
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        WarningStopRecorder recorder;
+        SettingsData cfg;
+        cfg.capture_directory = temp.path().toStdString();
+        cfg.save_quick_recording_enabled = true;
+        cfg.record_exit_after_encode = false;
+
+        RecorderHudWindow hud({70, 80, 320, 220}, cfg, &recorder);
+        hud.showSession({70, 80, 320, 220});
+
+        // No 50ms global VK_ESCAPE polling timer should exist on RecorderHudWindow.
+        for (const auto* timer : hud.findChildren<QTimer*>()) {
+            QVERIFY2(timer->interval() != 50, "Global 50ms Escape poll timer must not exist");
+        }
+
+        QSignalSpy warnSpy(&hud, &RecorderHudWindow::recordingWarning);
+        QSignalSpy saveSpy(&hud, &RecorderHudWindow::recordingSaved);
+        QVERIFY(hud.beginCountdown(0));
+        QCOMPARE(hud.recorderState(), RecorderState::Recording);
+
+        // Simulate low-disk automatic stop: must warn AND still save the finalized recording.
+        recorder.triggerAutoStopWithWarning();
+        QTRY_COMPARE(saveSpy.count(), 1);
+        QCOMPARE(warnSpy.count(), 1);
+        QVERIFY(warnSpy.first().first().toString().contains(QStringLiteral("磁盘剩余空间不足")));
+        QVERIFY(QFileInfo::exists(saveSpy.first().first().toString()));
         hud.cancelRecording();
     }
 };

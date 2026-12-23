@@ -9,17 +9,23 @@
 #include <mutex>
 #include <thread>
 
+#include <QFileInfo>
+#include <QStorageInfo>
+
 namespace swooframe::core::recorder {
 
 namespace {
 
 constexpr Tick pollPeriod = ticksPerSecond / 125;
 constexpr Tick statsPeriod = ticksPerSecond / 8;
+constexpr Tick diskCheckPeriod = ticksPerSecond * 2;
 
+int64_t queryFreeDiskBytes(const QString& path) {
+    const QStorageInfo info(QFileInfo(path).absolutePath());
+    return info.isValid() && info.isReady() ? info.bytesAvailable() : -1;
+}
 struct Position {
-    Tick wallStart;
-    Tick segmentStart;
-    Tick elapsed;
+    Tick wallStart, segmentStart, elapsed;
     RecorderState state;
     bool stopping;
     uint64_t revision;
@@ -33,8 +39,11 @@ void notify(const IScreenRecorder::StatsCallback& callback, const RecordStats& s
 
 class Recorder final : public IScreenRecorder {
 public:
-    Recorder(CaptureFrame capture, std::shared_ptr<const ISettingsStore> settings)
-        : capture_(std::move(capture)), settings_(std::move(settings)) {}
+    Recorder(CaptureFrame capture, std::shared_ptr<const ISettingsStore> settings,
+             ClockFn clock, FreeBytesFn freeBytes)
+        : capture_(std::move(capture)), settings_(std::move(settings)),
+          clock_(clock ? std::move(clock) : ClockFn(clockTicks)),
+          freeBytes_(freeBytes ? std::move(freeBytes) : FreeBytesFn(queryFreeDiskBytes)) {}
     ~Recorder() override {
         stop();
         if (worker_.joinable()) worker_.join();
@@ -99,7 +108,7 @@ public:
     bool pause() override {
         const std::scoped_lock lock(mutex_);
         if (stopping_ || stats_.state != RecorderState::Recording) return false;
-        elapsed_ = elapsedAt(clockTicks());
+        elapsed_ = elapsedAt(clock_());
         stats_.state = RecorderState::Paused;
         ++revision_;
         changed_.notify_all();
@@ -110,7 +119,7 @@ public:
         const std::scoped_lock lock(mutex_);
         if (stopping_ || stats_.state != RecorderState::Paused) return false;
         segmentStart_ = elapsed_;
-        wallStart_ = clockTicks();
+        wallStart_ = clock_();
         stats_.state = RecorderState::Recording;
         ++revision_;
         changed_.notify_all();
@@ -121,7 +130,7 @@ public:
         std::unique_lock lock(mutex_);
         if (!active_) return stats_;
         if (!stopping_) {
-            elapsed_ = elapsedAt(clockTicks());
+            elapsed_ = elapsedAt(clock_());
             stopping_ = true;
             ++revision_;
             changed_.notify_all();
@@ -188,13 +197,13 @@ private:
 
     RecordStats viewStats() const {
         auto result = stats_;
-        result.elapsedMs = elapsedAt(clockTicks()) / 10'000;
+        result.elapsedMs = elapsedAt(clock_()) / 10'000;
         return result;
     }
 
     Position position() const {
         const std::scoped_lock lock(mutex_);
-        return {wallStart_, segmentStart_, elapsedAt(clockTicks()), stats_.state, stopping_, revision_, visuals_};
+        return {wallStart_, segmentStart_, elapsedAt(clock_()), stats_.state, stopping_, revision_, visuals_};
     }
 
     void wait(const Position& previous, Tick period) {
@@ -222,13 +231,14 @@ private:
         const ComApartment apartment;
         const bool mp4 = config.format == RecordingFormat::Mp4H264;
         std::optional<MediaFoundation> media;
-        if (!config.deferExport && (mp4 || config.enableCameraPip)) media.emplace();
+        if (mp4 || (!config.deferExport && config.enableCameraPip)) media.emplace();
         const bool speakers = mp4 && config.captureSystemAudio, microphone = mp4 && config.captureMicrophone;
         WasapiMixer audio(speakers, microphone, config.systemAudioDevice, config.microphoneDevice);
         std::shared_ptr<RecordingSpool> recording;
         std::unique_ptr<Encoder> fileEncoder;
         if (config.deferExport) recording = createRecordingSpool(config, audio.available());
         else fileEncoder = mp4 ? mp4Encoder(config, audio.available()) : animatedEncoder(config);
+        const QString storagePath = recording ? spoolStoragePath(*recording) : qtPath(config.outputPath);
         auto* encoder = recording ? &spoolEncoder(*recording) : fileEncoder.get();
         MfCamera legacyCamera(!config.deferExport && config.enableCameraPip);
         InputCamCompositor compositor(config, recordingOverlaySettings(settings_));
@@ -237,7 +247,7 @@ private:
         progress.unavailableAudio = audio.unavailableAudio();
         {
             const std::scoped_lock lock(mutex_);
-            wallStart_ = clockTicks();
+            wallStart_ = clock_();
             stats_.state = RecorderState::Recording;
             stats_.unavailableAudio = progress.unavailableAudio;
             initialized_ = true;
@@ -247,8 +257,8 @@ private:
 
         ImageBuffer pending;
         Tick pendingAt = 0;
-        Tick lastVideoEnd = 0;
-        Tick lastReport = 0;
+        Tick lastVideoEnd = 0, lastReport = 0, lastDiskCheck = 0;
+        std::string stopNotice;
         uint64_t observedRevision = 0;
         int64_t nextSlot = 0;
         auto pos = position();
@@ -305,12 +315,17 @@ private:
             }
 
             audio.writeUntil(std::min(lastVideoEnd, pos.elapsed - 3 * pollPeriod), *encoder);
-            if (config.deferExport && progress.encodedFrames >= 3600) {
-                const std::scoped_lock lock(mutex_);
-                if (!stopping_) {
-                    elapsed_ = elapsedAt(clockTicks());
-                    stopping_ = true;
-                    ++revision_;
+            if (pos.elapsed >= lastDiskCheck + diskCheckPeriod) {
+                lastDiskCheck = pos.elapsed;
+                const int64_t avail = freeBytes_(storagePath);
+                if (avail >= 0 && avail < kMinFreeRecordingBytes) {
+                    stopNotice = "磁盘剩余空间不足，已自动停止并保存当前录屏。";
+                    const std::scoped_lock lock(mutex_);
+                    if (!stopping_) {
+                        elapsed_ = elapsedAt(clock_());
+                        stopping_ = true;
+                        ++revision_;
+                    }
                 }
             }
             const auto now = position();
@@ -344,6 +359,7 @@ private:
         progress.elapsedMs = pos.elapsed / 10'000;
         progress.effectiveFps = double(progress.encodedFrames) * ticksPerSecond / end;
         progress.outputBytes = encoder->bytes();
+        progress.errorMessage = std::move(stopNotice);
         if (recording) {
             const std::scoped_lock lock(mutex_);
             if (!discarding_) recording_ = std::move(recording);
@@ -353,6 +369,8 @@ private:
 
     CaptureFrame capture_;
     std::shared_ptr<const ISettingsStore> settings_;
+    ClockFn clock_;
+    FreeBytesFn freeBytes_;
     CameraFeed camera_;
     RecordingVisuals visuals_;
     mutable std::mutex mutex_;
@@ -370,11 +388,11 @@ private:
     unsigned waiters_ = 0;
     uint64_t revision_ = 0;
 };
-
 }  // namespace
 
-std::unique_ptr<IScreenRecorder> makeRecorder(CaptureFrame capture, std::shared_ptr<const ISettingsStore> settings) {
-    return std::make_unique<Recorder>(std::move(capture), std::move(settings));
+std::unique_ptr<IScreenRecorder> makeRecorder(
+    CaptureFrame capture, std::shared_ptr<const ISettingsStore> settings, ClockFn clock, FreeBytesFn freeBytes) {
+    return std::make_unique<Recorder>(std::move(capture), std::move(settings), std::move(clock), std::move(freeBytes));
 }
 
 }  // namespace swooframe::core::recorder

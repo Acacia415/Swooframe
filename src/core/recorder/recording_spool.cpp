@@ -49,15 +49,27 @@ const wchar_t* formatSuffix(RecordingFormat format) {
 class RecordingSpool final : public Encoder {
 public:
     RecordingSpool(const RecordConfig& config, bool withAudio)
-        : config(config), withAudio(withAudio),
+        : config(config), withAudio(withAudio), liveMp4(config.format == RecordingFormat::Mp4H264),
           folder_(QDir::temp().filePath(QStringLiteral("swooframe-recording-XXXXXX"))) {
         if (!folder_.isValid()) throw std::runtime_error("Could not create temporary recording storage");
+        if (liveMp4) {
+            path = folder_.filePath(QStringLiteral("staged.mp4"));
+            auto staged = config;
+            staged.outputPath = std::filesystem::path(path.toStdWString());
+            staged.deferExport = false;
+            liveEncoder_ = mp4Encoder(staged, withAudio);
+            return;
+        }
         path = folder_.filePath(QStringLiteral("capture.frames"));
         file_.setFileName(path);
         if (!file_.open(QIODevice::WriteOnly)) throw std::runtime_error("Could not open temporary recording storage");
     }
 
     void video(const ImageBuffer& frame, Tick start, Tick duration) override {
+        if (liveEncoder_) {
+            liveEncoder_->video(frame, start, duration);
+            return;
+        }
         const int stride = config.region.width * 4;
         const int height = config.region.height;
         const qsizetype byteCount = qsizetype(stride) * height;
@@ -82,28 +94,44 @@ public:
     }
 
     void audio(std::span<const int16_t> samples, int64_t firstFrame) override {
+        if (liveEncoder_) {
+            liveEncoder_->audio(samples, firstFrame);
+            return;
+        }
         writePacket(file_, Packet::Audio, firstFrame, 0,
                     QByteArray::fromRawData(reinterpret_cast<const char*>(samples.data()), samples.size_bytes()));
     }
 
-    void finish(std::stop_token stop, const IScreenRecorder::ProgressCallback&) override {
+    void finish(std::stop_token stop, const IScreenRecorder::ProgressCallback& progress) override {
+        if (liveEncoder_) {
+            liveEncoder_->finish(stop, progress);
+            finalBytes_ = liveEncoder_->bytes();
+            liveEncoder_.reset();
+            return;
+        }
         if (stop.stop_requested()) return;
         if (!file_.flush()) throw std::runtime_error("Could not flush recorded frames");
         file_.close();
         previous_ = {};
     }
 
-    uint64_t bytes() const override { return estimated_; }
+    uint64_t bytes() const override {
+        if (liveMp4) return liveEncoder_ ? liveEncoder_->bytes() : finalBytes_;
+        return estimated_;
+    }
 
     const RecordConfig config;
     const bool withAudio;
+    const bool liveMp4;
     QString path;
 
 private:
     QTemporaryDir folder_;
     QFile file_;
     QByteArray previous_;
+    std::unique_ptr<Encoder> liveEncoder_;
     uint64_t estimated_ = 0;
+    uint64_t finalBytes_ = 0;
 };
 
 namespace {
@@ -151,6 +179,36 @@ void replaySpool(const RecordingSpool& spool, Encoder& encoder, std::stop_token 
     }
 }
 
+uint64_t copyStagedFile(const QString& sourcePath, const QString& destPath, std::stop_token stop,
+                        const IScreenRecorder::ProgressCallback& progress) {
+    QFile src(sourcePath);
+    if (!src.open(QIODevice::ReadOnly)) throw std::runtime_error("Could not reopen staged MP4 recording");
+    QFile dst(destPath);
+    if (!dst.open(QIODevice::WriteOnly)) throw std::runtime_error("Could not stage MP4 recording export");
+    const qint64 total = src.size();
+    QByteArray chunk(1024 * 1024, Qt::Uninitialized);
+    qint64 copied = 0;
+    int lastPercent = -1;
+    while (!src.atEnd() && !stop.stop_requested()) {
+        const qint64 read = src.read(chunk.data(), chunk.size());
+        if (read < 0) throw std::runtime_error("Could not read staged MP4 recording");
+        if (read == 0) break;
+        if (dst.write(chunk.constData(), read) != read) throw std::runtime_error("Could not write MP4 recording output");
+        copied += read;
+        if (progress && total > 0) {
+            const int percent = std::min(99, static_cast<int>(copied * 99 / total));
+            if (percent > lastPercent) {
+                progress(percent);
+                lastPercent = percent;
+            }
+        }
+    }
+    if (stop.stop_requested()) return 0;
+    if (!dst.flush()) throw std::runtime_error("Could not flush MP4 recording output");
+    dst.close();
+    return static_cast<uint64_t>(copied);
+}
+
 }  // namespace
 
 std::shared_ptr<RecordingSpool> createRecordingSpool(const RecordConfig& config, bool withAudio) {
@@ -158,6 +216,8 @@ std::shared_ptr<RecordingSpool> createRecordingSpool(const RecordConfig& config,
 }
 
 Encoder& spoolEncoder(RecordingSpool& spool) { return spool; }
+QString spoolStoragePath(const RecordingSpool& spool) { return spool.path; }
+bool spoolUsesLiveMp4(const RecordingSpool& spool) { return spool.liveMp4; }
 
 RecordExportResult exportSpool(const RecordingSpool& spool, const RecordExportRequest& request,
                                std::stop_token stop, const IScreenRecorder::ProgressCallback& progress) {
@@ -176,23 +236,33 @@ RecordExportResult exportSpool(const RecordingSpool& spool, const RecordExportRe
         QStringLiteral("recording") + QString::fromWCharArray(suffix)).toStdWString());
 
     const bool mp4 = config.format == RecordingFormat::Mp4H264;
-    const bool withAudio = mp4 && spool.withAudio;
-    std::optional<ComApartment> apartment;
-    std::optional<MediaFoundation> media;
-    if (mp4) {
-        apartment.emplace();
-        media.emplace();
+    uint64_t bytes = 0;
+    if (spool.liveMp4 && mp4) {
+        bytes = copyStagedFile(spool.path, qtPath(config.outputPath), stop, progress);
+        if (stop.stop_requested()) return {.cancelled = true};
+    } else {
+        const bool withAudio = mp4 && spool.withAudio;
+        std::optional<ComApartment> apartment;
+        std::optional<MediaFoundation> media;
+        if (mp4 || spool.liveMp4) {
+            apartment.emplace();
+            media.emplace();
+        }
+        auto encoder = mp4 ? mp4Encoder(config, withAudio) : animatedEncoder(config);
+        const int finalShare = config.format == RecordingFormat::Gif ? 45 : 5;
+        if (spool.liveMp4) {
+            replayMp4ToEncoder(spool.path, spool.config.region, spool.config.fps, *encoder, stop, progress, finalShare);
+        } else {
+            replaySpool(spool, *encoder, stop, progress, finalShare, withAudio);
+        }
+        if (stop.stop_requested()) return {.cancelled = true};
+        encoder->finish(stop, [&](int percent) {
+            if (progress && !stop.stop_requested()) progress(99 - finalShare + percent * finalShare / 100);
+        });
+        if (stop.stop_requested()) return {.cancelled = true};
+        bytes = encoder->bytes();
+        encoder.reset();
     }
-    auto encoder = mp4 ? mp4Encoder(config, withAudio) : animatedEncoder(config);
-    const int finalShare = config.format == RecordingFormat::Gif ? 45 : 5;
-    replaySpool(spool, *encoder, stop, progress, finalShare, withAudio);
-    if (stop.stop_requested()) return {.cancelled = true};
-    encoder->finish(stop, [&](int percent) {
-        if (progress && !stop.stop_requested()) progress(99 - finalShare + percent * finalShare / 100);
-    });
-    if (stop.stop_requested()) return {.cancelled = true};
-    const auto bytes = encoder->bytes();
-    encoder.reset();
     const auto published = publishRecording(qtPath(config.outputPath), qtPath(target), request.replaceExisting, stop);
     if (published.isEmpty()) {
         if (stop.stop_requested()) return {.cancelled = true};

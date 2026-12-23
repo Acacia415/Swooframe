@@ -4,6 +4,7 @@ if(WIN32)
         recorder_configuration.cpp
         recording_spool.cpp
         mf_mp4_encoder.cpp
+        mf_mp4_reader.cpp
         wasapi_audio_mixer.cpp
         gif_webp_encoder.cpp
         gif_palette.cpp

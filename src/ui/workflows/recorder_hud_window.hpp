@@ -118,14 +118,13 @@ private:
     SavePathPicker savePathPicker_;
     QThreadPool exportPool_;
     std::stop_source exportStop_;
-    QTimer countdownTimer_, escapeTimer_, cameraTimer_;
+    QTimer countdownTimer_, cameraTimer_;
     QDeadlineTimer countdownDeadline_;
     bool hasRecording_ = false;
     bool saveCompleted_ = false;
     bool chooserOpen_ = false;
     bool closed_ = false;
     bool endedByExport_ = false;
-    bool escapeHeld_ = false;
     uint64_t recordingGeneration_ = 0;
     int countdownRemaining_ = 0;
     int countdownSeconds_ = 0;

@@ -43,10 +43,14 @@ public:
 
 std::unique_ptr<Encoder> mp4Encoder(const RecordConfig& config, bool withAudio);
 std::unique_ptr<Encoder> animatedEncoder(const RecordConfig& config);
+void replayMp4ToEncoder(const QString& mp4Path, const PixelRect& region, int fps, Encoder& encoder,
+                        std::stop_token stop, const IScreenRecorder::ProgressCallback& progress, int finishShare);
 
 class RecordingSpool;
 std::shared_ptr<RecordingSpool> createRecordingSpool(const RecordConfig& config, bool withAudio);
 Encoder& spoolEncoder(RecordingSpool& spool);
+QString spoolStoragePath(const RecordingSpool& spool);
+bool spoolUsesLiveMp4(const RecordingSpool& spool);
 RecordExportResult exportSpool(const RecordingSpool& spool, const RecordExportRequest& request,
                                std::stop_token stop, const IScreenRecorder::ProgressCallback& progress);
 
@@ -55,8 +59,13 @@ struct OverlaySettings {
     int maxContinuedChars = 15;
 };
 
+constexpr int64_t kMinFreeRecordingBytes = 256LL * 1024 * 1024;
 using CaptureFrame = std::function<ImageBuffer(const PixelRect&)>;
+using ClockFn = std::function<Tick()>;
+using FreeBytesFn = std::function<int64_t(const QString&)>;
 OverlaySettings recordingOverlaySettings(const std::shared_ptr<const ISettingsStore>& settings);
-std::unique_ptr<IScreenRecorder> makeRecorder(CaptureFrame capture, std::shared_ptr<const ISettingsStore> settings = {});
+std::unique_ptr<IScreenRecorder> makeRecorder(
+    CaptureFrame capture, std::shared_ptr<const ISettingsStore> settings = {},
+    ClockFn clock = {}, FreeBytesFn freeBytes = {});
 
 }  // namespace swooframe::core::recorder

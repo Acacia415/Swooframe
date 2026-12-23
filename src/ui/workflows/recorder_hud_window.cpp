@@ -11,10 +11,6 @@
 #include <QPushButton>
 #include <QThread>
 
-#ifdef _WIN32
-#include <windows.h>
-#endif
-
 #include "swooframe/fakes/fake_screen_recorder.hpp"
 #include "ui/foundation/capture_window_geometry.hpp"
 #include "ui/foundation/native_save_dialog.hpp"
@@ -22,32 +18,6 @@
 namespace swooframe::ui {
 
 namespace {
-
-bool usesEscapePoll() {
-#ifdef _WIN32
-    return QApplication::platformName() == QStringLiteral("windows") &&
-           !qEnvironmentVariableIsSet("SWOOFRAME_DISABLE_HOST_SYSTEM_INTEGRATION");
-#else
-    return false;
-#endif
-}
-
-bool escapePressed() {
-#ifdef _WIN32
-    return (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
-#else
-    return false;
-#endif
-}
-
-bool modifiedEscape() {
-#ifdef _WIN32
-    return (GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_SHIFT) | GetAsyncKeyState(VK_MENU) |
-            GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000;
-#else
-    return false;
-#endif
-}
 
 using contracts::RecorderState;
 
@@ -77,13 +47,6 @@ RecorderHudWindow::RecorderHudWindow(
 
     countdownTimer_.setInterval(80);
     connect(&countdownTimer_, &QTimer::timeout, this, &RecorderHudWindow::refreshCountdown);
-    escapeTimer_.setInterval(50);
-    connect(&escapeTimer_, &QTimer::timeout, this, [this] {
-        const bool pressed = escapePressed();
-        const bool rising = pressed && !escapeHeld_;
-        escapeHeld_ = pressed;
-        if (rising && !modifiedEscape()) handleEscape();
-    });
 }
 
 RecorderHudWindow::~RecorderHudWindow() {
@@ -185,8 +148,7 @@ bool RecorderHudWindow::startRecordingNow() {
         };
         if (QThread::currentThread() == thread() && stats.state != RecorderState::Idle &&
             stats.state != RecorderState::Error) apply();
-        else if (QThread::currentThread() != thread())
-            QMetaObject::invokeMethod(this, std::move(apply), Qt::QueuedConnection);
+        else QMetaObject::invokeMethod(this, std::move(apply), Qt::QueuedConnection);
     };
     if (!recorder_->start(config, observer)) {
         if (excludeToolbar) setCaptureExcluded(this, false);
@@ -222,6 +184,9 @@ bool RecorderHudWindow::stopAndFinalize() {
         emit recordingFailed(error);
         return false;
     }
+    if (!stopped.errorMessage.empty()) {
+        emit recordingWarning(QString::fromStdString(stopped.errorMessage));
+    }
     if (!explicitOutputPath_.isEmpty()) return beginExport(explicitOutputPath_, false);
     if (settings_.save_quick_recording_enabled) return beginExport(resolvedOutputFilePath(), true);
     exportManual();
@@ -235,7 +200,6 @@ void RecorderHudWindow::closeEvent(QCloseEvent* event) {
         closed_ = true;
         exportStop_.request_stop();
         countdownTimer_.stop();
-        escapeTimer_.stop();
         setCameraPreview(false);
         regionOverlay_->hide();
         recorder_->discard();
@@ -259,10 +223,7 @@ void RecorderHudWindow::keyPressEvent(QKeyEvent* event) {
         return;
     }
     if (event->key() == Qt::Key_Escape && event->modifiers() == Qt::NoModifier) {
-        if (!event->isAutoRepeat() && !(usesEscapePoll() && escapeHeld_ && escapePressed())) {
-            if (usesEscapePoll()) escapeHeld_ = escapePressed();
-            handleEscape();
-        }
+        if (!event->isAutoRepeat()) handleEscape();
         event->accept();
         return;
     }
@@ -283,10 +244,6 @@ void RecorderHudWindow::showSession(const QRect& logicalRegion) {
     raise();
     activateWindow();
     setFocus(Qt::ActiveWindowFocusReason);
-    if (usesEscapePoll()) {
-        escapeHeld_ = escapePressed();
-        escapeTimer_.start();
-    }
 }
 
 }  // namespace swooframe::ui
